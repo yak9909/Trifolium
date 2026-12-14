@@ -22,7 +22,7 @@ int main(){
     native::Bar bar;
     if(!bar.create(GetModuleHandle(nullptr)))return 3;
     int errors=0;
-    auto wait=[](auto done,int ms=15000){
+    auto wait=[](auto done,int ms=10000){
         auto until=GetTickCount64()+ms;
         do{
             MSG msg{};
@@ -36,34 +36,55 @@ int main(){
         printf("%s %s\n",ok?"PASS":"FAIL",label);fflush(stdout);errors+=!ok;
         return ok;
     };
-    auto focusTestWindow=[&](const wchar_t* suffix){
-        for(auto& t:bar.tabs)if(t.label.find(testPrefix+suffix)!=wstring::npos&&GetForegroundWindow()!=t.h)
-            SetForegroundWindow(t.h);
-    };
+    bar.paused=true;
     native::launch(a.c_str());
-    if(check(wait([&]{focusTestWindow(L"-A");return bar.count()==1&&bar.active&&IsWindowVisible(bar.hwnd);}),"native Explorer auto capture")){
-        HWND one=bar.active;
-        check(bar.dark==native::darkMode(),"theme");
-        native::launch(b.c_str());
-        if(check(wait([&]{focusTestWindow(L"-B");return bar.count()==2&&bar.active!=one&&bar.active&&IsIconic(one);}),"auto grouping")){
-            HWND two=bar.active;
-            check(native::explorer(one)&&native::explorer(two)&&GetAncestor(one,GA_ROOT)==one&&GetAncestor(two,GA_ROOT)==two,"original top-level Explorer windows");
-            auto point=MAKELPARAM(bar.px(35),bar.px(12));
-            SendMessage(bar.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point);
-            SendMessage(bar.hwnd,WM_LBUTTONUP,0,point);
-            check(wait([&]{focusTestWindow(L"-A");return bar.active==one&&!IsIconic(one)&&IsIconic(two);}),"switch by clicking first tab");
-            check(wait([&]{                RECT rect{};GetWindowRect(bar.hwnd,&rect);
+    native::launch(b.c_str());
+    if(check(wait([&]{bar.scan();return bar.count()==2;}),"find both pre-existing windows")){
+        wait([&]{return bar.index(GetForegroundWindow())>=0;},2000);
+        bar.paused=false;
+        bar.group(bar.tabs.front().h,true);
+        if(check(wait([&]{return bar.active&&bar.count()==2&&
+                IsWindowVisible(bar.hwnd)&&!IsWindowVisible(bar.tabs[1-bar.index(bar.active)].h);}),"fold existing windows")){
+            HWND one=bar.active,two=bar.tabs[1-bar.index(one)].h;
+            auto click=[&](HWND target){
+                int x=bar.px(35)+(bar.index(target)-bar.first)*bar.step;
+                POINT pt{x,bar.px(12)},saved{};
+                ClientToScreen(bar.hwnd,&pt);
+                if(!GetCursorPos(&saved)||WindowFromPoint(pt)!=bar.hwnd)return;
+                if(!SetCursorPos(pt.x,pt.y))return;
+                if(WindowFromPoint(pt)==bar.hwnd&&bar.hit(x,bar.px(12))==bar.index(target)){
+                    INPUT clicks[2]{};
+                    clicks[0].type=clicks[1].type=INPUT_MOUSE;
+                    clicks[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN;
+                    clicks[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
+                    SendInput(2,clicks,sizeof(INPUT));
+                    wait([&]{return bar.pending==target||bar.active==target;},500);
+                }
+                POINT end{};
+                if(GetCursorPos(&end)&&end.x==pt.x&&end.y==pt.y)SetCursorPos(saved.x,saved.y);
+            };
+            auto selected=[&](HWND h,HWND other){
+                return bar.active==h&&GetForegroundWindow()==h&&IsWindowVisible(h)&&!IsWindowVisible(other)
+                    &&!IsIconic(other)&&!IsIconic(h);
+            };
+            check(bar.dark==native::darkMode(),"theme");
+            click(two);
+            check(wait([&]{return selected(two,one);}),"switch without minimizing");
+            click(one);
+            check(wait([&]{return selected(one,two);}),"switch back without minimizing");
+            check(wait([&]{
+                RECT rect{};GetWindowRect(bar.hwnd,&rect);
                 POINT p{rect.left+bar.px(40),rect.top+bar.px(14)};
-                return WindowFromPoint(p)==bar.hwnd;}),"tab bar above Explorer");
-            RECT r{};GetWindowRect(bar.hwnd,&r);
-            POINT pointOnBar{r.left+bar.px(40),r.top+bar.px(14)};
-            wchar_t cls[100]{};GetClassName(WindowFromPoint(pointOnBar),cls,100);
-            printf("top %ls, rect %ld %ld %ld %ld, active %d fg %d visible %d\n",cls,r.left,r.top,r.right,r.bottom,bar.index(bar.active),bar.index(GetForegroundWindow()),IsWindowVisible(bar.hwnd));
+                return WindowFromPoint(p)==bar.hwnd;
+            }),"clickable above Explorer");
             bar.paused=true;bar.release();
-            check(wait([&]{return !IsIconic(two)&&!IsIconic(one)&&!IsWindowVisible(bar.hwnd);}),"restore on pause");
+            check(wait([&]{return IsWindowVisible(one)&&IsWindowVisible(two)&&!IsIconic(two)&&!IsIconic(one)&&!IsWindowVisible(bar.hwnd);}),"restore on pause");
         }
     }
-    printf("found %d, active %d, foreground %d, visible %d\n",bar.count(),bar.index(bar.active),bar.index(GetForegroundWindow()),IsWindowVisible(bar.hwnd));
+    if(errors){
+        printf("tabs %d fg %d active %d bar %d\n",bar.count(),bar.index(GetForegroundWindow()),bar.index(bar.active),IsWindowVisible(bar.hwnd));
+        for(auto& t:bar.tabs)printf("visible %d iconic %d ours %d enabled %d popup %d\n",IsWindowVisible(t.h),IsIconic(t.h),native::ours(t.h),IsWindowEnabled(t.h),GetLastActivePopup(t.h)!=t.h);
+    }
     DestroyWindow(bar.hwnd);
     vector<HWND> owned;
     EnumWindows(native::Bar::collect,reinterpret_cast<LPARAM>(&owned));

@@ -9,8 +9,11 @@ constexpr wchar_t BarClass[]=L"Trifolium.Native.1";
 constexpr UINT TrayMessage=WM_APP+20;
 constexpr int NewTab=-2,Options=-3,CloseOffset=10000;
 
+constexpr wchar_t HiddenBy[]=L"Trifolium.HiddenBy.1";
+HANDLE ownerId(){return reinterpret_cast<HANDLE>(ULONG_PTR(GetCurrentProcessId()));}
+bool ours(HWND h){return GetProp(h,HiddenBy)==ownerId();}
 bool explorer(HWND h){
-    if(!h||!IsWindowVisible(h)||GetWindow(h,GW_OWNER))return false;
+    if(!h||(!IsWindowVisible(h)&&!ours(h))||GetWindow(h,GW_OWNER))return false;
     wchar_t name[64]{};
     GetClassName(h,name,64);
     if(wcscmp(name,L"CabinetWClass")&&wcscmp(name,L"ExploreWClass"))return false;
@@ -56,10 +59,10 @@ void launch(const wchar_t* path=nullptr){
 struct Entry {
     HWND h;
     wstring label;
-    bool parked=false;
 };
 struct Bar {
-    HWND hwnd{},active{};
+    HWND hwnd{},active{},pending{};
+    ULONGLONG deadline=0;
     vector<Entry> tabs;
     NOTIFYICONDATA icon{};
     UINT taskbar=RegisterWindowMessage(L"TaskbarCreated");
@@ -83,17 +86,36 @@ struct Bar {
         Shell_NotifyIcon(NIM_ADD,&icon);
         if(info.hIcon)DestroyIcon(info.hIcon);
     }
+    static void reveal(HWND h){
+        if(!ours(h))return;
+        ShowWindowAsync(h,SW_SHOWNOACTIVATE);
+        RemoveProp(h,HiddenBy);
+    }
+    static void hideTab(HWND h){
+        if(!IsWindowEnabled(h)||!explorer(h))return;
+        HWND popup=GetLastActivePopup(h);
+        if(popup!=h&&IsWindowVisible(popup))return;
+        if(SetProp(h,HiddenBy,ownerId()))
+            ShowWindowAsync(h,SW_HIDE);
+    }
+    void fold(){
+        if(!active||GetForegroundWindow()!=active||!IsWindowVisible(active)||IsIconic(active))return;
+        for(auto& t:tabs){
+            HWND h=t.h;
+            if(h==active||!IsWindowVisible(h)||!IsWindowEnabled(h)||cloaked(h)||!explorer(h))continue;
+            if(GetForegroundWindow()==active)hideTab(h);
+        }
+    }
     void release(){
         ShowWindow(hwnd,SW_HIDE);
-        for(auto& t:tabs)if(t.parked&&explorer(t.h)&&IsIconic(t.h))
-            ShowWindowAsync(t.h,SW_SHOWNOACTIVATE);
-        tabs.clear();active=nullptr;
+        for(auto& t:tabs)reveal(t.h);
+        tabs.clear();active=pending=nullptr;
     }
     static BOOL CALLBACK collect(HWND h,LPARAM data){
 #ifdef NATIVE_TEST
         if(title(h).find(testPrefix)==wstring::npos)return TRUE;
 #endif
-        if(explorer(h)&&!cloaked(h))reinterpret_cast<vector<HWND>*>(data)->push_back(h);
+        if(explorer(h)&&(ours(h)||!cloaked(h)))reinterpret_cast<vector<HWND>*>(data)->push_back(h);
         return TRUE;
     }
     void scan(){
@@ -101,7 +123,7 @@ struct Bar {
         EnumWindows(collect,reinterpret_cast<LPARAM>(&found));
         erase_if(tabs,[&](auto& t){
             if(find(found.begin(),found.end(),t.h)!=found.end())return false;
-            if(t.parked&&explorer(t.h)&&IsIconic(t.h))ShowWindowAsync(t.h,SW_SHOWNOACTIVATE);
+            reveal(t.h);
             return true;
         });
         for(HWND h:found)if(index(h)<0)tabs.push_back({h,title(h)});
@@ -110,26 +132,26 @@ struct Bar {
         InvalidateRect(hwnd,nullptr,FALSE);
     }
     void group(HWND dest,bool activate){
-        int from=index(active),to=index(dest);
-        if(to<0||!explorer(dest)||!IsWindowEnabled(dest)||cloaked(dest))return;
-        bool align=from>=0&&dest!=active&&explorer(active)&&!IsIconic(active)
-            &&IsWindowEnabled(active)&&!cloaked(active);
-        if(align){
+        if(index(dest)<0||!explorer(dest)||!IsWindowEnabled(dest)||(!ours(dest)&&cloaked(dest)))return;
+        if(activate){pending=dest;deadline=GetTickCount64()+1600;}
+        if((activate||dest!=pending)&&dest!=active&&index(active)>=0&&explorer(active)&&!IsIconic(active)&&!cloaked(active)){
             WINDOWPLACEMENT placement{sizeof(placement)};
             if(GetWindowPlacement(active,&placement)){
                 placement.flags=WPF_ASYNCWINDOWPLACEMENT;
-                placement.showCmd=IsZoomed(active)?SW_SHOWMAXIMIZED:SW_SHOWNOACTIVATE;
+                placement.showCmd=IsZoomed(active)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL;
                 SetWindowPlacement(dest,&placement);
             }
         }
-        if(IsIconic(dest))ShowWindowAsync(dest,SW_RESTORE);
-        if(activate)SetForegroundWindow(dest);
-        // Never minimize the last usable window if Windows refused activation.
-        if(GetForegroundWindow()!=dest)return;
-        if(align&&!IsIconic(dest)&&ShowWindowAsync(active,SW_SHOWMINNOACTIVE))
-            tabs[from].parked=true;
-        tabs[to].parked=false;
+        if(activate){
+            if(IsIconic(dest))ShowWindowAsync(dest,SW_RESTORE);
+            else SetWindowPos(dest,HWND_TOP,0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_ASYNCWINDOWPOS);
+            SetForegroundWindow(dest);
+        }
+        if(GetForegroundWindow()!=dest||!IsWindowVisible(dest)||IsIconic(dest))return;
+        pending=nullptr;
+        RemoveProp(dest,HiddenBy);
         active=dest;
+        fold();
         InvalidateRect(hwnd,nullptr,FALSE);
     }
     void layout(RECT r){
@@ -149,7 +171,8 @@ struct Bar {
         int x=r.left+left,y=r.top+px(IsZoomed(active)?1:4);
         RECT old{};GetWindowRect(hwnd,&old);
         if(!IsWindowVisible(hwnd)||x!=old.left||y!=old.top||old.right-x!=width||old.bottom-y!=height||
-            !(GetWindowLongPtr(hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST)){
+            !(GetWindowLongPtr(hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST)||
+            WindowFromPoint(POINT{x+px(12),y+height/2})!=hwnd){
             SetWindowPos(hwnd,HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
             InvalidateRect(hwnd,nullptr,FALSE);
         }
@@ -157,19 +180,46 @@ struct Bar {
     void tick(){
         if(paused||menuOpen||GetCapture()==hwnd)return;
         HWND fg=GetForegroundWindow();
-        if(fg==hwnd)return;
+        if(pending){
+            if(!explorer(pending)||GetTickCount64()>deadline){
+                if(IsWindowVisible(pending)&&!IsIconic(pending)&&ours(active)){
+                    active=pending;RemoveProp(active,HiddenBy);
+                }
+                pending=nullptr;
+                if(fg==hwnd&&active&&IsWindowVisible(active))SetForegroundWindow(active);
+            }else if(fg!=pending||IsIconic(pending)||!IsWindowVisible(pending)){
+                if(IsWindowVisible(pending)&&!IsIconic(pending)&&fg==active&&active!=pending){
+                    // A tab click can show Explorer before it accepts foreground activation.
+                    // Only displace the old window once the replacement is visible.
+                    hideTab(active);
+                }
+                if(IsIconic(pending))ShowWindowAsync(pending,SW_RESTORE);
+                else SetWindowPos(pending,HWND_TOP,0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_ASYNCWINDOWPOS);
+                SetForegroundWindow(pending);
+                return;
+            }else group(pending,false);
+        }
+        if(fg==hwnd){if(active&&IsWindowVisible(active))SetForegroundWindow(active);return;}
+        if(active&&!IsWindow(active)){
+            int old=index(active);
+            active=nullptr;
+            scan();
+            if(count())group(tabs[clamp(old,0,count()-1)].h,true);
+            fg=GetForegroundWindow();
+        }
         auto now=GetTickCount64();
         bool fresh=fg!=active&&index(fg)<0&&explorer(fg);
         if(fresh||now>=nextScan){
-            scan();nextScan=now+650;
+            scan();nextScan=now+500;
+            if(fg==active)fold();
         }
-        if(index(fg)<0||IsIconic(fg)||!IsWindowEnabled(fg)||cloaked(fg)){
+        if(index(fg)<0||!IsWindowVisible(fg)||IsIconic(fg)||!IsWindowEnabled(fg)||cloaked(fg)){
             ShowWindow(hwnd,SW_HIDE);
             if(index(active)<0)active=nullptr;
             return;
         }
         if(active!=fg)group(fg,false);
-        if(active!=fg)return;
+        if(active!=fg){ShowWindow(hwnd,SW_HIDE);return;}
         RECT r{};
         if(FAILED(DwmGetWindowAttribute(active,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))))GetWindowRect(active,&r);
         layout(r);
@@ -239,6 +289,7 @@ struct Bar {
         HWND h=tabs[i].h;
         if(!explorer(h)||!IsWindowEnabled(h)||cloaked(h))return;
         if(h==active&&count()>1)group(tabs[(i+1)%count()].h,true);
+        if(h!=active&&ours(h))reveal(h);
         PostMessage(h,WM_CLOSE,0,0);nextScan=0;
     }
     void menu(){
@@ -272,7 +323,7 @@ struct Bar {
         case WM_ERASEBKGND:return 1;
         case WM_PAINT:draw();return 0;
         case WM_SETTINGCHANGE:case WM_THEMECHANGED:nextScan=0;return 0;
-        case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
+        case WM_MOUSEACTIVATE:return MA_ACTIVATE;
         case WM_NCHITTEST:{
             POINT p{GET_X_LPARAM(b),GET_Y_LPARAM(b)};ScreenToClient(hwnd,&p);
             return hit(p.x,p.y)<0?HTTRANSPARENT:HTCLIENT;
@@ -290,15 +341,16 @@ struct Bar {
         case WM_CAPTURECHANGED:pressed=-1;return 0;
         case WM_LBUTTONUP:{
             int before=pressed;ReleaseCapture();
+            if(before!=id&&active)SetForegroundWindow(active);
             if(before==id){
-                if(id==NewTab)launch();
+                if(id==NewTab){if(active)SetForegroundWindow(active);launch();}
                 else if(id==Options)menu();
                 else if(id>=CloseOffset)close(id-CloseOffset);
                 else if(id>=0&&id<count())group(tabs[id].h,true);
             }
             return 0;
         }
-        case WM_MBUTTONUP:if(id>=0)close(id%CloseOffset);return 0;
+        case WM_MBUTTONUP:if(id>=0)close(id%CloseOffset);if(active)SetForegroundWindow(active);return 0;
         case WM_RBUTTONUP:menu();return 0;
         case WM_MOUSEWHEEL:
             if(count())group(tabs[(index(active)+(GET_WHEEL_DELTA_WPARAM(a)<0?1:count()-1))%count()].h,true);
@@ -322,17 +374,42 @@ struct Bar {
     bool create(HINSTANCE app){
         WNDCLASS wc{};wc.hInstance=app;wc.lpfnWndProc=proc;wc.lpszClassName=BarClass;
         wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
-        return RegisterClass(&wc)&&CreateWindowEx(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+        return RegisterClass(&wc)&&CreateWindowEx(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
             BarClass,L"Trifolium",WS_POPUP,0,0,0,0,nullptr,nullptr,app,this);
     }
 };
+// Recover only windows marked by this instance if it exits before release().
+int recover(DWORD pid){
+    HANDLE parent=OpenProcess(SYNCHRONIZE,FALSE,pid);
+    if(!parent)return 1;
+    WaitForSingleObject(parent,INFINITE);
+    CloseHandle(parent);
+    EnumWindows([](HWND h,LPARAM id)->BOOL{
+        if(GetProp(h,HiddenBy)==reinterpret_cast<HANDLE>(id)){
+            if(!IsWindowVisible(h))ShowWindowAsync(h,SW_SHOWNOACTIVATE);
+            RemoveProp(h,HiddenBy);
+        }
+        return TRUE;
+    },pid);
+    return 0;
+}
+bool startRecovery(){
+    wchar_t exe[32768]{};
+    if(!GetModuleFileName(nullptr,exe,ARRAYSIZE(exe)))return false;
+    wstring cmd=L"\""+wstring(exe)+L"\" --recover "+to_wstring(GetCurrentProcessId());
+    STARTUPINFO si{sizeof(si)};PROCESS_INFORMATION child{};
+    if(!CreateProcess(exe,cmd.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&child))return false;
+    CloseHandle(child.hThread);CloseHandle(child.hProcess);return true;
+}
 int run(HINSTANCE app,int argc,wchar_t** argv){
+    if(argc==3&&!wcscmp(argv[1],L"--recover"))return recover(wcstoul(argv[2],nullptr,10));
     HANDLE lock=CreateMutex(nullptr,FALSE,L"Local\\Trifolium.Native.1");
     bool running=GetLastError()==ERROR_ALREADY_EXISTS;
     for(int i=1;i<argc;i++)launch(argv[i]);
     if(running){if(argc==1)launch();CloseHandle(lock);return 0;}
     Bar bar;
     if(!bar.create(app))return 1;
+    if(!startRecovery()){DestroyWindow(bar.hwnd);return 1;}
     bar.scan();
     if(argc==1){
         if(bar.tabs.empty())launch();
