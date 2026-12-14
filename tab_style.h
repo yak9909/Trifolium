@@ -42,7 +42,7 @@ struct Renderer {
         if(!rounded&&FAILED(shapes->CreateStrokeStyle(StrokeStyleProperties(D2D1_CAP_STYLE_ROUND,
             D2D1_CAP_STYLE_ROUND,D2D1_CAP_STYLE_ROUND,D2D1_LINE_JOIN_ROUND),nullptr,0,&rounded)))return false;
         if(!closeIcon&&!makeCloseIcon())return false;
-        auto props=RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        auto props=RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE));
         if(FAILED(shapes->CreateDCRenderTarget(&props,&dc)))return false;
         return SUCCEEDED(dc->CreateSolidColorBrush(ColorF(0u),&brush));
@@ -107,10 +107,10 @@ struct Renderer {
         auto line=[&](float x,float y,float a,float b){
             dc->DrawLine(Point2F(x,y),Point2F(a,b),ink(fg),1.65f,rounded.Get());
         };
-        int current=bar.index(bar.active);
+        int current=bar.opening?bar.displayed()-1:bar.index(bar.active);
         auto over=[&](int i){return bar.hover==i||bar.hover==i+T::closeBase;};
         auto left=[&](int i){return (bar.px(27)+(i-bar.first)*bar.step)/scale;};
-        int last=min(bar.first+bar.visible,bar.count());
+        int last=min(bar.first+bar.visible,bar.displayed());
         for(int i=bar.first;i<last;i++){
             float l=left(i),r=left(i+1);
             if(i!=current&&over(i))
@@ -121,6 +121,12 @@ struct Renderer {
         if(current>=bar.first&&current<last)surface(left(current)+3,left(current+1)-3,h,selected);
         for(int i=bar.first;i<last;i++){
             float l=left(i),cx=bar.closeX(i)/scale;
+            if(i>=bar.count()){
+                dc->DrawEllipse(Ellipse(Point2F(l+19,cy),6,6),ink(fg,0.55f),1.4f);
+                line(l+19,cy-3.5f,l+19,cy);line(l+19,cy,l+21.5f,cy+1.5f);
+                if(cx-l>34)dc->DrawText(L"新しいタブ",5,format.Get(),RectF(l+33,0,cx+10,h),ink(fg),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                continue;
+            }
             if(cx-l>52){
                 dc->FillRoundedRectangle(RoundedRect(RectF(l+13,cy-7,l+21,cy-3),1.5f,1.5f),ink(0xeaa62e));
                 dc->FillRoundedRectangle(RoundedRect(RectF(l+13,cy-5,l+29,cy+6),1.5f,1.5f),ink(0xffcd54));
@@ -137,7 +143,8 @@ struct Renderer {
         }
         float plus=left(bar.first+bar.visible)+16;
         circle(13.5f,T::menuId);line(10,cy-1.5f,13.5f,cy+2);line(13.5f,cy+2,17,cy-1.5f);
-        circle(plus,T::newId);line(plus-5,cy,plus+5,cy);line(plus,cy-5,plus,cy+5);
+        circle(plus,T::newId);
+        line(plus-5,cy,plus+5,cy);line(plus,cy-5,plus,cy+5);
         if(FAILED(dc->EndDraw())){brush.Reset();dc.Reset();}
     }
 };

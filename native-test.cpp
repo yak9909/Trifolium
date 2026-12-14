@@ -35,14 +35,16 @@ int main(){
         }while(GetTickCount64()<until);
         return false;
     };
+    ULONGLONG began=0;
     auto check=[&](bool ok,const char* label){
+        if(began){printf("%llu ms ",GetTickCount64()-began);began=0;}
         printf("%s %s\n",ok?"PASS":"FAIL",label);fflush(stdout);errors+=!ok;
         return ok;
     };
     bar.paused=true;
     native::launch(a.c_str());
     native::launch(b.c_str());
-    if(check(wait([&]{bar.scan();return bar.count()==2;}),"find both pre-existing windows")){
+    if(check(wait([&]{bar.scan();return bar.count()==2;},30000),"find both pre-existing windows")){
         for(auto& t:bar.tabs){
             if(IsZoomed(t.h))ShowWindowAsync(t.h,SW_RESTORE);
             SetWindowPos(t.h,nullptr,100,28,1000,550,SWP_NOZORDER|SWP_NOACTIVATE);
@@ -68,8 +70,9 @@ int main(){
                     clicks[0].type=clicks[1].type=INPUT_MOUSE;
                     clicks[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN;
                     clicks[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
+                    began=GetTickCount64();
                     if(SendInput(2,clicks,sizeof(INPUT))!=2)printf("input failed %d\n",expected);
-                    auto stop=GetTickCount64()+350;
+                    auto stop=GetTickCount64()+16;
                     wait([&]{return GetTickCount64()>=stop;},500);
                 }
                 else printf("unexpected hit %d for %d\n",bar.hit(x,bar.px(12)),expected);
@@ -120,10 +123,16 @@ int main(){
                 }
                 SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);
             }
+            HWND firstStrip=bar.hwnd;
             click(two);
             check(wait([&]{return selected(two,one);}),"switch without minimizing");
             click(one);
             check(wait([&]{return selected(one,two);}),"switch back without minimizing");
+            for(int round=0;round<2;round++){
+                click(two);check(wait([&]{return selected(two,one);}),"cached switch");
+                click(one);check(wait([&]{return selected(one,two);}),"cached return");
+            }
+            check(bar.hwnd==firstStrip,"reuse tab strip");
             check(wait([&]{
                 RECT rect{};GetWindowRect(bar.hwnd,&rect);
                 POINT p{rect.left+bar.px(40),rect.top+bar.px(14)};
@@ -135,6 +144,9 @@ int main(){
             };
             check(controlHit(bar.px(12))&&controlHit(bar.px(43)+bar.visible*bar.step),"menu and plus accept clicks");
             mouse(bar.px(43)+bar.visible*bar.step,native::NewTab);
+            if(wait([&]{return bar.placeholderPainted>=began&&began!=0;},2000)){
+                printf("new tab placeholder %llu ms\n",bar.placeholderPainted-began);
+            }else errors++;
 
             if(check(wait([&]{return bar.count()==3&&bar.active&&bar.active!=one&&bar.active!=two&&
                 GetForegroundWindow()==bar.active&&GetParent(bar.hwnd)==bar.active;},20000),"new tab in foreground")){

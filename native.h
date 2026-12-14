@@ -1,6 +1,7 @@
 #pragma once
 #include <dwmapi.h>
 #include "tab_style.h"
+#include <memory>
 #pragma comment(lib,"dwmapi.lib")
 #pragma comment(lib,"advapi32.lib")
 
@@ -57,9 +58,30 @@ void launch(const wchar_t* path=nullptr){
     ShellExecute(nullptr,L"open",exe,args.c_str(),nullptr,SW_SHOWNORMAL);
 }
 
+// Invoke Explorer's registered new-window command directly. Respect the
+// Explorer startup preference when the user clicks + without a path.
+bool openNewWindow(const wchar_t* path){
+    DWORD mode=2,size=sizeof(mode);
+    if(!path){
+        RegGetValue(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                    L"LaunchTo",RRF_RT_REG_DWORD,nullptr,&mode,&size);
+        if(mode!=1&&mode!=2)return false;
+        path=mode==1?L"shell:MyComputerFolder":L"shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}";
+    }
+    PIDLIST_ABSOLUTE id=nullptr;
+    if(FAILED(SHParseDisplayName(path,nullptr,&id,0,nullptr)))return false;
+    SHELLEXECUTEINFO info{sizeof(info)};
+    info.fMask=SEE_MASK_IDLIST|SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;
+    info.lpVerb=L"opennewwindow";info.lpIDList=id;info.nShow=SW_SHOWNORMAL;
+    bool ok=ShellExecuteEx(&info)!=FALSE;
+    CoTaskMemFree(id);
+    return ok;
+}
+
 struct Entry {
     HWND h;
     wstring label;
+    HWND strip{};
 };
 struct Bar {
     static constexpr int closeBase=CloseOffset,menuId=Options,newId=NewTab;
@@ -73,7 +95,17 @@ struct Bar {
     UINT taskbar=RegisterWindowMessage(L"TaskbarCreated");
     bool dark=darkMode(),menuOpen=false,paused=false;
     int dpi=96,width=0,height=0,first=0,visible=0,step=0,hover=-1,pressed=-1;
-    ULONGLONG nextScan=0;
+    ULONGLONG nextScan=0,readyAfter=0;
+    bool warming=false,fast=false;
+    int opening=0;
+#ifdef NATIVE_TEST
+    ULONGLONG placeholderPainted=0;
+#endif
+    int displayed()const{return count()+opening;}
+    void pace(bool busy){
+        if(busy==fast)return;
+        fast=busy;SetTimer(controller,1,busy?15:90,nullptr);
+    }
     int px(int n)const{return MulDiv(n,dpi,96);}
     int count()const{return int(tabs.size());}
     int index(HWND h)const{
@@ -84,6 +116,10 @@ struct Bar {
     void unmount(){
         if(hwnd)DestroyWindow(hwnd);
         hwnd=nullptr;hover=pressed=-1;
+    }
+    void retire(Entry& e){
+        if(e.strip&&GetParent(e.strip)==e.h)DestroyWindow(e.strip);
+        e.strip=nullptr;
     }
     void tray(){
         icon.cbSize=sizeof(icon);icon.hWnd=controller;icon.uID=1;
@@ -112,61 +148,108 @@ struct Bar {
         if(!active||!IsWindowVisible(active)||IsIconic(active))return;
         for(auto& t:tabs){
             HWND h=t.h;
-            if(h==active||!IsWindowVisible(h)||!IsWindowEnabled(h)||cloaked(h)||!explorer(h))continue;
+            if(h==active||!IsWindowVisible(h)||cloaked(h))continue;
             if(GetForegroundWindow()!=h)hideTab(h);
         }
     }
     void release(){
         unmount();
-        for(auto& t:tabs)reveal(t.h);
+        for(auto& t:tabs){retire(t);reveal(t.h);}
+        pace(false);warming=false;opening=0;
         tabs.clear();active=pending=closingAfterSwitch=nullptr;openingUntil=0;
     }
     static BOOL CALLBACK collect(HWND h,LPARAM data){
+        if(!explorer(h)||(!ours(h)&&cloaked(h)))return TRUE;
 #ifdef NATIVE_TEST
         if(title(h).find(testPrefix)==wstring::npos)return TRUE;
 #endif
-        if(explorer(h)&&(ours(h)||!cloaked(h)))reinterpret_cast<vector<HWND>*>(data)->push_back(h);
+        reinterpret_cast<vector<HWND>*>(data)->push_back(h);
         return TRUE;
+    }
+    static DWORD WINAPI openWorker(void* raw){
+        std::unique_ptr<wstring> folder(static_cast<wstring*>(raw));
+        HRESULT hr=OleInitialize(nullptr);
+        auto path=folder->empty()?nullptr:folder->c_str();
+        if(FAILED(hr)||!openNewWindow(path))launch(path);
+        if(SUCCEEDED(hr))OleUninitialize();
+        return 0;
     }
     void addTab(){
         openingUntil=GetTickCount64()+10000;
-        nextScan=0;
-        launch(newFolder);
+        ++opening;
+        nextScan=0;pace(true);
+        auto request=new wstring(newFolder?newFolder:L"");
+        if(!QueueUserWorkItem(openWorker,request,WT_EXECUTEDEFAULT)){
+            delete request;launch(newFolder);
+        }
+        if(hwnd&&active){layout();redraw();UpdateWindow(hwnd);}
+#ifdef NATIVE_TEST
+        placeholderPainted=GetTickCount64();
+#endif
     }
     void scan(){
         vector<HWND> found;
-        EnumWindows(collect,reinterpret_cast<LPARAM>(&found));
+        // Ask USER32 to filter by class, rather than inspecting every desktop window.
+        for(auto cls:{L"CabinetWClass",L"ExploreWClass"}){
+            HWND after=nullptr;
+            while((after=FindWindowEx(nullptr,after,cls,nullptr))!=nullptr){
+                if(find(found.begin(),found.end(),after)!=found.end())break;
+                collect(after,reinterpret_cast<LPARAM>(&found));
+            }
+        }
+        bool changed=false;
         erase_if(tabs,[&](auto& t){
             if(find(found.begin(),found.end(),t.h)!=found.end())return false;
-            reveal(t.h);
+            changed=true;retire(t);reveal(t.h);
             return true;
         });
         HWND added=nullptr;
         for(HWND h:found)if(index(h)<0){
-            tabs.push_back({h,title(h)});
+            changed=true;tabs.push_back({h,title(h)});
             if(!added)added=h;
+            if(opening>0)--opening;
         }
         if(added&&openingUntil>GetTickCount64()){
-            openingUntil=0;
+            if(!opening)openingUntil=0;
             group(added,true);
         }
-        for(auto& t:tabs)t.label=title(t.h);
-        dark=darkMode();
-        redraw();
+        for(auto& t:tabs)if(t.h==active||!ours(t.h)){
+            auto label=title(t.h);
+            if(t.label!=label){t.label=std::move(label);changed=true;}
+        }
+        bool theme=darkMode();
+        if(theme!=dark){dark=theme;changed=true;}
+        if(changed)redraw();
     }
     void group(HWND dest,bool activate){
         if(activate&&dest==active&&GetForegroundWindow()==active&&IsWindowVisible(active)&&!IsIconic(active))return;
         if(index(dest)<0||!explorer(dest)||!IsWindowEnabled(dest)||(!ours(dest)&&cloaked(dest)))return;
-        if(activate){pending=dest;deadline=GetTickCount64()+1600;}
+        if(activate){
+            warming=false;pending=dest;deadline=GetTickCount64()+2200;pace(true);
+        }
         if((activate||dest!=pending)&&dest!=active&&index(active)>=0&&explorer(active)&&!IsIconic(active)&&!cloaked(active)){
-            WINDOWPLACEMENT placement{sizeof(placement)};
-            if(GetWindowPlacement(active,&placement)){
-                placement.flags=WPF_ASYNCWINDOWPLACEMENT;
-                placement.showCmd=IsZoomed(active)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL;
-                SetWindowPlacement(dest,&placement);
+            RECT a{},b{};
+            GetWindowRect(active,&a);GetWindowRect(dest,&b);
+            bool same=EqualRect(&a,&b)!=FALSE;
+            if(activate&&ours(dest)&&!IsWindowVisible(dest)&&!IsIconic(dest)&&
+               IsZoomed(active)==IsZoomed(dest)&&(!IsZoomed(active)||same)){
+                // Keep the current Explorer in front until the target has painted.
+                UINT flags=SWP_SHOWWINDOW|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS|SWP_NOOWNERZORDER;
+                if(same)flags|=SWP_NOMOVE|SWP_NOSIZE;
+                if(SetWindowPos(dest,active,a.left,a.top,a.right-a.left,a.bottom-a.top,flags)){
+                    warming=true;readyAfter=GetTickCount64()+16;return;
+                }
+            }
+            if(!same||IsZoomed(active)!=IsZoomed(dest)){
+                WINDOWPLACEMENT placement{sizeof(placement)};
+                if(GetWindowPlacement(active,&placement)){
+                    placement.flags=WPF_ASYNCWINDOWPLACEMENT;
+                    placement.showCmd=IsZoomed(active)?SW_SHOWMAXIMIZED:SW_SHOWNORMAL;
+                    SetWindowPlacement(dest,&placement);
+                }
             }
         }
-        if(activate){
+        if(activate&&GetForegroundWindow()!=dest){
             if(IsIconic(dest))ShowWindowAsync(dest,SW_RESTORE);
             else SetWindowPos(dest,HWND_TOP,0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_ASYNCWINDOWPOS);
             SetForegroundWindow(dest);
@@ -178,7 +261,7 @@ struct Bar {
             }
             return;
         }
-        pending=nullptr;
+        pending=nullptr;warming=false;
         RemoveProp(dest,HiddenBy);
         active=dest;
         if(closingAfterSwitch){
@@ -188,11 +271,19 @@ struct Bar {
                 PostMessage(old,WM_CLOSE,0,0);
             }
             nextScan=GetTickCount64()+250;
-        }else fold();
-        redraw();
+        }else{
+            fold();
+            if(!opening)nextScan=GetTickCount64()+400;
+        }
+        layout();redraw();
+        if(hwnd)UpdateWindow(hwnd);
     }
     void layout(){
-        if(hwnd&&GetParent(hwnd)!=active)unmount();
+        int selected=index(active);if(selected<0)return;
+        if(!hwnd||GetParent(hwnd)!=active){
+            hwnd=tabs[selected].strip;hover=pressed=-1;
+            if(hwnd&&GetParent(hwnd)!=active)hwnd=nullptr;
+        }
         RECT r{};GetClientRect(active,&r);
         dpi=int(GetDpiForWindow(active));if(!dpi)dpi=96;
         int left=px(128),right=px(166);
@@ -201,11 +292,10 @@ struct Bar {
         if(available<px(90)){if(hwnd)ShowWindow(hwnd,SW_HIDE);return;}
         height=px(IsZoomed(active)?29:28);
         int area=available-px(58);
-        visible=min(count(),max(1,area/px(90)));
+        visible=min(displayed(),max(1,area/px(90)));
         step=min(px(strip::stride),area/max(1,visible));
         width=step*visible+px(58);
-        int selected=index(active);
-        first=clamp(first,max(0,selected-visible+1),max(0,min(selected,count()-visible)));
+        first=opening?max(0,displayed()-visible):clamp(first,max(0,selected-visible+1),max(0,min(selected,count()-visible)));
         int y=px(IsZoomed(active)?1:3);
         if(!hwnd){
             auto old=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(active));
@@ -213,6 +303,7 @@ struct Bar {
                 left,y,width,height,active,nullptr,GetModuleHandle(nullptr),this);
             if(old)SetThreadDpiAwarenessContext(old);
             if(!hwnd)return;
+            tabs[selected].strip=hwnd;
         }
         RECT bounds{};GetWindowRect(hwnd,&bounds);
         MapWindowPoints(nullptr,active,reinterpret_cast<POINT*>(&bounds),2);
@@ -225,6 +316,18 @@ struct Bar {
     void tick(){
         if(paused||menuOpen||(hwnd&&GetCapture()==hwnd))return;
         HWND fg=GetForegroundWindow();
+        auto now=GetTickCount64();
+        if(openingUntil&&now>=openingUntil){opening=0;openingUntil=0;redraw();}
+        pace(pending||openingUntil);
+        if(warming&&pending&&fg==active&&now<deadline){
+            if(!IsWindowVisible(pending)||now<readyAfter)return;
+            // Do not expose an invalidated frame while Explorer is catching up.
+            if(now<readyAfter+120&&GetUpdateRect(pending,nullptr,FALSE))return;
+            warming=false;
+            SetForegroundWindow(pending);
+            fg=GetForegroundWindow();
+            if(fg!=pending)return;
+        }
         if(pending){
             if(!explorer(pending)||GetTickCount64()>deadline){
                 if(IsWindowVisible(pending)&&!IsIconic(pending)&&ours(active)){
@@ -242,7 +345,7 @@ struct Bar {
                 else SetWindowPos(pending,HWND_TOP,0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_ASYNCWINDOWPOS);
                 SetForegroundWindow(pending);
                 return;
-            }else group(pending,false);
+            }else {group(pending,false);return;}
         }
         if(fg==controller){if(active&&IsWindowVisible(active))SetForegroundWindow(active);return;}
         if(active&&!IsWindow(active)){
@@ -252,10 +355,10 @@ struct Bar {
             if(count())group(tabs[clamp(old,0,count()-1)].h,true);
             fg=GetForegroundWindow();
         }
-        auto now=GetTickCount64();
         bool fresh=fg!=active&&index(fg)<0&&explorer(fg);
+        if(opening&&fg==active&&now<nextScan)return;
         if(fresh||now>=nextScan){
-            scan();nextScan=now+500;
+            scan();nextScan=now+(openingUntil?110:500);
             if(pending)return;
             fg=GetForegroundWindow();
             if(active&&index(fg)<0&&!pending)fold();
@@ -267,8 +370,7 @@ struct Bar {
             else if(IsWindowVisible(active)&&!IsIconic(active))layout();
             return;
         }
-        if(active!=fg)group(fg,false);
-        if(active!=fg)return;
+        if(active!=fg){group(fg,false);return;}
         layout();
     }
     int closeX(int i)const{return px(27)+(i-first+1)*step-px(21);}
@@ -279,6 +381,7 @@ struct Bar {
         x-=px(27);
         if(x>=step*visible)return x<step*visible+px(30)?NewTab:-1;
         int i=first+x/step;
+        if(i>=count())return -4;
         int dx=x+px(27)-closeX(i),dy=y-height/2;
         int radius=px(strip::buttonSize/2);
         return dx>=-radius&&dx<radius&&dy>=-radius&&dy<radius?CloseOffset+i:i;
@@ -346,8 +449,8 @@ struct Bar {
             if(hover!=id){hover=id;redraw();}
             return 0;
         }
-        case WM_LBUTTONDOWN:hover=pressed=id;SetCapture(hwnd);redraw();return 0;
-        case WM_CAPTURECHANGED:pressed=-1;redraw();return 0;
+        case WM_LBUTTONDOWN:hover=pressed=id;SetCapture(hwnd);if(id>=CloseOffset||id<0)redraw();return 0;
+        case WM_CAPTURECHANGED:if(pressed>=CloseOffset||pressed<0)redraw();pressed=-1;return 0;
         case WM_LBUTTONUP:{
             int before=pressed;ReleaseCapture();
             if(before!=id&&active)SetForegroundWindow(active);
@@ -376,6 +479,14 @@ struct Bar {
         if(m==WM_NCCREATE){
             self=static_cast<Bar*>(reinterpret_cast<CREATESTRUCT*>(b)->lpCreateParams);
             self->hwnd=h;SetWindowLongPtr(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
+        }
+        if(self&&m==WM_NCDESTROY){
+            for(auto& e:self->tabs)if(e.strip==h)e.strip=nullptr;
+        }
+        if(self&&h!=self->hwnd){
+            if(m==WM_ERASEBKGND)return 1;
+            if(m==WM_PAINT){PAINTSTRUCT ps{};BeginPaint(h,&ps);EndPaint(h,&ps);return 0;}
+            return DefWindowProc(h,m,a,b);
         }
         return self?self->message(m,a,b):DefWindowProc(h,m,a,b);
     }
