@@ -19,14 +19,17 @@ int main(){
     testPrefix=L"TrifoliumCheck-"+to_wstring(GetCurrentProcessId())+L"-"+to_wstring(GetTickCount64());
     wstring a=wstring(temp)+testPrefix+L"-A",b=wstring(temp)+testPrefix+L"-B";
     if(!CreateDirectory(a.c_str(),nullptr)||!CreateDirectory(b.c_str(),nullptr))return 2;
+    wstring c=wstring(temp)+testPrefix+L"-C";
+    if(!CreateDirectory(c.c_str(),nullptr))return 2;
     native::Bar bar;
+    bar.newFolder=c.c_str();
     if(!bar.create(GetModuleHandle(nullptr)))return 3;
     int errors=0;
     auto wait=[](auto done,int ms=10000){
         auto until=GetTickCount64()+ms;
         do{
             MSG msg{};
-            while(PeekMessage(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessage(&msg);}
+            for(int n=0;n<40&&PeekMessage(&msg,nullptr,0,0,PM_REMOVE);++n){TranslateMessage(&msg);DispatchMessage(&msg);}
             if(done())return true;
             Sleep(20);
         }while(GetTickCount64()<until);
@@ -40,34 +43,83 @@ int main(){
     native::launch(a.c_str());
     native::launch(b.c_str());
     if(check(wait([&]{bar.scan();return bar.count()==2;}),"find both pre-existing windows")){
-        wait([&]{return bar.index(GetForegroundWindow())>=0;},2000);
+        for(auto& t:bar.tabs){
+            if(IsZoomed(t.h))ShowWindowAsync(t.h,SW_RESTORE);
+            SetWindowPos(t.h,nullptr,100,28,1000,550,SWP_NOZORDER|SWP_NOACTIVATE);
+        }
         bar.paused=false;
-        bar.group(bar.tabs.front().h,true);
+        bar.group(bar.index(GetForegroundWindow())>=0?GetForegroundWindow():bar.tabs.front().h,true);
         if(check(wait([&]{return bar.active&&bar.count()==2&&
                 IsWindowVisible(bar.hwnd)&&!IsWindowVisible(bar.tabs[1-bar.index(bar.active)].h);}),"fold existing windows")){
             HWND one=bar.active,two=bar.tabs[1-bar.index(one)].h;
-            auto click=[&](HWND target){
-                int x=bar.px(35)+(bar.index(target)-bar.first)*bar.step;
+            SetWindowPos(one,HWND_TOPMOST,100,28,1000,550,SWP_SHOWWINDOW);
+            wait([&]{return GetParent(bar.hwnd)==one&&IsWindowVisible(bar.hwnd);});
+            auto mouse=[&](int x,int expected){
+                if(!bar.hwnd||!IsWindowVisible(bar.hwnd)){printf("bar not visible for %d\n",expected);return;}
                 POINT pt{x,bar.px(12)},saved{};
                 ClientToScreen(bar.hwnd,&pt);
-                if(!GetCursorPos(&saved)||WindowFromPoint(pt)!=bar.hwnd)return;
+                if(!GetCursorPos(&saved)||!wait([&]{return WindowFromPoint(pt)==bar.hwnd;},1200)){
+                    wchar_t cls[120]{};GetClassName(WindowFromPoint(pt),cls,120);
+                    printf("blocked %d at %ld %ld class %ls active %d fg %d\n",expected,pt.x,pt.y,cls,bar.index(bar.active),bar.index(GetForegroundWindow()));return;
+                }
                 if(!SetCursorPos(pt.x,pt.y))return;
-                if(WindowFromPoint(pt)==bar.hwnd&&bar.hit(x,bar.px(12))==bar.index(target)){
+                if(WindowFromPoint(pt)==bar.hwnd&&bar.hit(x,bar.px(12))==expected){
                     INPUT clicks[2]{};
                     clicks[0].type=clicks[1].type=INPUT_MOUSE;
                     clicks[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN;
                     clicks[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
-                    SendInput(2,clicks,sizeof(INPUT));
-                    wait([&]{return bar.pending==target||bar.active==target;},500);
+                    if(SendInput(2,clicks,sizeof(INPUT))!=2)printf("input failed %d\n",expected);
+                    auto stop=GetTickCount64()+350;
+                    wait([&]{return GetTickCount64()>=stop;},500);
                 }
+                else printf("unexpected hit %d for %d\n",bar.hit(x,bar.px(12)),expected);
                 POINT end{};
                 if(GetCursorPos(&end)&&end.x==pt.x&&end.y==pt.y)SetCursorPos(saved.x,saved.y);
             };
+            auto click=[&](HWND target){
+                int i=bar.index(target);
+                mouse(bar.px(50)+(i-bar.first)*bar.step,i);
+            };
             auto selected=[&](HWND h,HWND other){
-                return bar.active==h&&GetForegroundWindow()==h&&IsWindowVisible(h)&&!IsWindowVisible(other)
+                return bar.hwnd&&GetParent(bar.hwnd)==h&&IsWindowVisible(bar.hwnd)&&bar.active==h&&GetForegroundWindow()==h&&IsWindowVisible(h)&&!IsWindowVisible(other)
                     &&!IsIconic(other)&&!IsIconic(h);
             };
             check(bar.dark==native::darkMode(),"theme");
+            check(GetParent(bar.hwnd)==one,"native child");
+            RECT a0{},a1{},t0{},t1{};
+            GetWindowRect(one,&a0);GetWindowRect(bar.hwnd,&t0);
+            if(!IsZoomed(one)){
+                SetWindowPos(one,nullptr,a0.left+32,a0.top+18,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+                GetWindowRect(one,&a1);GetWindowRect(bar.hwnd,&t1);
+                check(a1.left!=a0.left&&t1.left-t0.left==a1.left-a0.left&&t1.top-t0.top==a1.top-a0.top,"moves synchronously without timer");
+            }
+            click(one);
+            wait([&]{return GetForegroundWindow()==one;},1000);
+
+            SetWindowPos(one,HWND_NOTOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+            check(wait([&]{return selected(one,two);},1400),"active tab retains foreground");
+            int sel=bar.index(one),xClose=bar.closeX(sel);
+            check(bar.hit(xClose,bar.height/2)==native::CloseOffset+sel&&
+                  bar.hit(xClose+bar.px(14),bar.height/2)==sel,"close hit bounds");
+            if(GetEnvironmentVariable(L"TRIFOLIUM_PREVIEW",nullptr,0)){
+                const int w=bar.width,h=bar.height;
+                BITMAPINFO info{};info.bmiHeader={40,w,-h*3,1,32,BI_RGB};
+                HDC mem=CreateCompatibleDC(nullptr);void* pixels=nullptr;
+                HBITMAP bmp=CreateDIBSection(mem,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+                auto old=SelectObject(mem,bmp);
+                for(int j=0;j<3;j++){
+                    SetViewportOrgEx(mem,0,h*j,nullptr);
+                    bar.hover=j?native::CloseOffset+sel:-1;bar.pressed=j==2?bar.hover:-1;
+                    bar.renderer.paint(mem,bar);
+                }
+                bar.hover=bar.pressed=-1;GdiFlush();
+                FILE* f=nullptr;
+                if(pixels&&!fopen_s(&f,"out/strip.bmp","wb")){
+                    BITMAPFILEHEADER header{0x4d42,DWORD(54+w*h*12),0,0,54};
+                    fwrite(&header,14,1,f);fwrite(&info,40,1,f);fwrite(pixels,w*h*12,1,f);fclose(f);
+                }
+                SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);
+            }
             click(two);
             check(wait([&]{return selected(two,one);}),"switch without minimizing");
             click(one);
@@ -77,6 +129,25 @@ int main(){
                 POINT p{rect.left+bar.px(40),rect.top+bar.px(14)};
                 return WindowFromPoint(p)==bar.hwnd;
             }),"clickable above Explorer");
+            auto controlHit=[&](int x){
+                POINT point{x,bar.px(12)};ClientToScreen(bar.hwnd,&point);
+                return SendMessage(bar.hwnd,WM_NCHITTEST,0,MAKELPARAM(point.x,point.y))==HTCLIENT;
+            };
+            check(controlHit(bar.px(12))&&controlHit(bar.px(43)+bar.visible*bar.step),"menu and plus accept clicks");
+            mouse(bar.px(43)+bar.visible*bar.step,native::NewTab);
+
+            if(check(wait([&]{return bar.count()==3&&bar.active&&bar.active!=one&&bar.active!=two&&
+                GetForegroundWindow()==bar.active&&GetParent(bar.hwnd)==bar.active;},20000),"new tab in foreground")){
+                auto third=bar.active;
+                if(check(native::title(third).find(testPrefix+L"-C")!=wstring::npos,"correct new folder")){
+                    auto stable=GetTickCount64()+650;
+                    wait([&]{return GetTickCount64()>=stable&&IsWindowVisible(bar.hwnd)&&GetParent(bar.hwnd)==third;},2500);
+                    mouse(bar.closeX(bar.index(third)),native::CloseOffset+bar.index(third));
+                    check(wait([&]{return !IsWindow(third)&&bar.count()==2&&bar.active&&
+                        bar.active==GetForegroundWindow()&&GetParent(bar.hwnd)==bar.active;}),"close retains Explorer foreground");
+                }
+            }
+            if(errors)printf("before pause count %d active %d fg %d pending %d\n",bar.count(),bar.index(bar.active),bar.index(GetForegroundWindow()),bar.index(bar.pending));
             bar.paused=true;bar.release();
             check(wait([&]{return IsWindowVisible(one)&&IsWindowVisible(two)&&!IsIconic(two)&&!IsIconic(one)&&!IsWindowVisible(bar.hwnd);}),"restore on pause");
         }
@@ -85,11 +156,11 @@ int main(){
         printf("tabs %d fg %d active %d bar %d\n",bar.count(),bar.index(GetForegroundWindow()),bar.index(bar.active),IsWindowVisible(bar.hwnd));
         for(auto& t:bar.tabs)printf("visible %d iconic %d ours %d enabled %d popup %d\n",IsWindowVisible(t.h),IsIconic(t.h),native::ours(t.h),IsWindowEnabled(t.h),GetLastActivePopup(t.h)!=t.h);
     }
-    DestroyWindow(bar.hwnd);
+    DestroyWindow(bar.controller);
     vector<HWND> owned;
     EnumWindows(native::Bar::collect,reinterpret_cast<LPARAM>(&owned));
     for(HWND h:owned)if(native::title(h).find(testPrefix)!=wstring::npos)PostMessage(h,WM_CLOSE,0,0);
     wait([&]{return none_of(owned.begin(),owned.end(),IsWindow);});
-    RemoveDirectory(a.c_str());RemoveDirectory(b.c_str());
+    RemoveDirectory(c.c_str());RemoveDirectory(a.c_str());RemoveDirectory(b.c_str());
     OleUninitialize();return errors;
 }

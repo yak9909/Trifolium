@@ -1,5 +1,6 @@
 #pragma once
 #include <dwmapi.h>
+#include "tab_style.h"
 #pragma comment(lib,"dwmapi.lib")
 #pragma comment(lib,"advapi32.lib")
 
@@ -61,8 +62,12 @@ struct Entry {
     wstring label;
 };
 struct Bar {
-    HWND hwnd{},active{},pending{};
-    ULONGLONG deadline=0;
+    static constexpr int closeBase=CloseOffset,menuId=Options,newId=NewTab;
+    strip::Renderer renderer;
+    const wchar_t* newFolder=nullptr;
+    HWND controller{},hwnd{},active{},pending{};
+    ULONGLONG deadline=0,openingUntil=0;
+    HWND closingAfterSwitch{};
     vector<Entry> tabs;
     NOTIFYICONDATA icon{};
     UINT taskbar=RegisterWindowMessage(L"TaskbarCreated");
@@ -75,8 +80,13 @@ struct Bar {
         for(int i=0;i<count();++i)if(tabs[i].h==h)return i;
         return -1;
     }
+    void redraw(){if(hwnd)InvalidateRect(hwnd,nullptr,FALSE);}
+    void unmount(){
+        if(hwnd)DestroyWindow(hwnd);
+        hwnd=nullptr;hover=pressed=-1;
+    }
     void tray(){
-        icon.cbSize=sizeof(icon);icon.hWnd=hwnd;icon.uID=1;
+        icon.cbSize=sizeof(icon);icon.hWnd=controller;icon.uID=1;
         icon.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
         icon.uCallbackMessage=TrayMessage;
         SHSTOCKICONINFO info{sizeof(info)};
@@ -99,17 +109,17 @@ struct Bar {
             ShowWindowAsync(h,SW_HIDE);
     }
     void fold(){
-        if(!active||GetForegroundWindow()!=active||!IsWindowVisible(active)||IsIconic(active))return;
+        if(!active||!IsWindowVisible(active)||IsIconic(active))return;
         for(auto& t:tabs){
             HWND h=t.h;
             if(h==active||!IsWindowVisible(h)||!IsWindowEnabled(h)||cloaked(h)||!explorer(h))continue;
-            if(GetForegroundWindow()==active)hideTab(h);
+            if(GetForegroundWindow()!=h)hideTab(h);
         }
     }
     void release(){
-        ShowWindow(hwnd,SW_HIDE);
+        unmount();
         for(auto& t:tabs)reveal(t.h);
-        tabs.clear();active=pending=nullptr;
+        tabs.clear();active=pending=closingAfterSwitch=nullptr;openingUntil=0;
     }
     static BOOL CALLBACK collect(HWND h,LPARAM data){
 #ifdef NATIVE_TEST
@@ -117,6 +127,11 @@ struct Bar {
 #endif
         if(explorer(h)&&(ours(h)||!cloaked(h)))reinterpret_cast<vector<HWND>*>(data)->push_back(h);
         return TRUE;
+    }
+    void addTab(){
+        openingUntil=GetTickCount64()+10000;
+        nextScan=0;
+        launch(newFolder);
     }
     void scan(){
         vector<HWND> found;
@@ -126,12 +141,21 @@ struct Bar {
             reveal(t.h);
             return true;
         });
-        for(HWND h:found)if(index(h)<0)tabs.push_back({h,title(h)});
+        HWND added=nullptr;
+        for(HWND h:found)if(index(h)<0){
+            tabs.push_back({h,title(h)});
+            if(!added)added=h;
+        }
+        if(added&&openingUntil>GetTickCount64()){
+            openingUntil=0;
+            group(added,true);
+        }
         for(auto& t:tabs)t.label=title(t.h);
         dark=darkMode();
-        InvalidateRect(hwnd,nullptr,FALSE);
+        redraw();
     }
     void group(HWND dest,bool activate){
+        if(activate&&dest==active&&GetForegroundWindow()==active&&IsWindowVisible(active)&&!IsIconic(active))return;
         if(index(dest)<0||!explorer(dest)||!IsWindowEnabled(dest)||(!ours(dest)&&cloaked(dest)))return;
         if(activate){pending=dest;deadline=GetTickCount64()+1600;}
         if((activate||dest!=pending)&&dest!=active&&index(active)>=0&&explorer(active)&&!IsIconic(active)&&!cloaked(active)){
@@ -147,46 +171,67 @@ struct Bar {
             else SetWindowPos(dest,HWND_TOP,0,0,0,0,SWP_SHOWWINDOW|SWP_NOMOVE|SWP_NOSIZE|SWP_ASYNCWINDOWPOS);
             SetForegroundWindow(dest);
         }
-        if(GetForegroundWindow()!=dest||!IsWindowVisible(dest)||IsIconic(dest))return;
+        if(!IsWindowVisible(dest)||IsIconic(dest))return;
+        if(GetForegroundWindow()!=dest){
+            if(!active&&activate&&index(GetForegroundWindow())<0){
+                active=dest;pending=nullptr;fold();layout();
+            }
+            return;
+        }
         pending=nullptr;
         RemoveProp(dest,HiddenBy);
         active=dest;
-        fold();
-        InvalidateRect(hwnd,nullptr,FALSE);
+        if(closingAfterSwitch){
+            HWND old=closingAfterSwitch;closingAfterSwitch=nullptr;
+            if(old!=active&&index(old)>=0&&explorer(old)){
+                if(hwnd&&GetParent(hwnd)==old)unmount();
+                PostMessage(old,WM_CLOSE,0,0);
+            }
+            nextScan=GetTickCount64()+250;
+        }else fold();
+        redraw();
     }
-    void layout(RECT r){
+    void layout(){
+        if(hwnd&&GetParent(hwnd)!=active)unmount();
+        RECT r{};GetClientRect(active,&r);
         dpi=int(GetDpiForWindow(active));if(!dpi)dpi=96;
         int left=px(128),right=px(166);
-        if(r.right-r.left<left+right+px(176))left=px(38);
-        int available=r.right-r.left-left-right;
-        if(available<px(90)){ShowWindow(hwnd,SW_HIDE);return;}
-
-        height=px(IsZoomed(active)?29:27);
+        if(r.right<left+right+px(176))left=px(38);
+        int available=r.right-left-right;
+        if(available<px(90)){if(hwnd)ShowWindow(hwnd,SW_HIDE);return;}
+        height=px(IsZoomed(active)?29:28);
         int area=available-px(58);
         visible=min(count(),max(1,area/px(90)));
-        step=min(px(192),area/max(1,visible));
+        step=min(px(strip::stride),area/max(1,visible));
         width=step*visible+px(58);
         int selected=index(active);
         first=clamp(first,max(0,selected-visible+1),max(0,min(selected,count()-visible)));
-        int x=r.left+left,y=r.top+px(IsZoomed(active)?1:4);
-        RECT old{};GetWindowRect(hwnd,&old);
-        if(!IsWindowVisible(hwnd)||x!=old.left||y!=old.top||old.right-x!=width||old.bottom-y!=height||
-            !(GetWindowLongPtr(hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST)||
-            WindowFromPoint(POINT{x+px(12),y+height/2})!=hwnd){
-            SetWindowPos(hwnd,HWND_TOPMOST,x,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
-            InvalidateRect(hwnd,nullptr,FALSE);
+        int y=px(IsZoomed(active)?1:3);
+        if(!hwnd){
+            auto old=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(active));
+            CreateWindowEx(WS_EX_NOPARENTNOTIFY,L"Trifolium.Strip",L"",WS_CHILD|WS_CLIPSIBLINGS,
+                left,y,width,height,active,nullptr,GetModuleHandle(nullptr),this);
+            if(old)SetThreadDpiAwarenessContext(old);
+            if(!hwnd)return;
+        }
+        RECT bounds{};GetWindowRect(hwnd,&bounds);
+        MapWindowPoints(nullptr,active,reinterpret_cast<POINT*>(&bounds),2);
+        if(!IsWindowVisible(hwnd)||bounds.left!=left||bounds.top!=y||
+           bounds.right-left!=width||bounds.bottom-y!=height||GetTopWindow(active)!=hwnd){
+            SetWindowPos(hwnd,HWND_TOP,left,y,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+            redraw();
         }
     }
     void tick(){
-        if(paused||menuOpen||GetCapture()==hwnd)return;
+        if(paused||menuOpen||(hwnd&&GetCapture()==hwnd))return;
         HWND fg=GetForegroundWindow();
         if(pending){
             if(!explorer(pending)||GetTickCount64()>deadline){
                 if(IsWindowVisible(pending)&&!IsIconic(pending)&&ours(active)){
                     active=pending;RemoveProp(active,HiddenBy);
                 }
-                pending=nullptr;
-                if(fg==hwnd&&active&&IsWindowVisible(active))SetForegroundWindow(active);
+                pending=closingAfterSwitch=nullptr;
+                if(fg==controller&&active&&IsWindowVisible(active))SetForegroundWindow(active);
             }else if(fg!=pending||IsIconic(pending)||!IsWindowVisible(pending)){
                 if(IsWindowVisible(pending)&&!IsIconic(pending)&&fg==active&&active!=pending){
                     // A tab click can show Explorer before it accepts foreground activation.
@@ -199,7 +244,7 @@ struct Bar {
                 return;
             }else group(pending,false);
         }
-        if(fg==hwnd){if(active&&IsWindowVisible(active))SetForegroundWindow(active);return;}
+        if(fg==controller){if(active&&IsWindowVisible(active))SetForegroundWindow(active);return;}
         if(active&&!IsWindow(active)){
             int old=index(active);
             active=nullptr;
@@ -211,85 +256,48 @@ struct Bar {
         bool fresh=fg!=active&&index(fg)<0&&explorer(fg);
         if(fresh||now>=nextScan){
             scan();nextScan=now+500;
-            if(fg==active)fold();
+            if(pending)return;
+            fg=GetForegroundWindow();
+            if(active&&index(fg)<0&&!pending)fold();
+            else if(fg==active)fold();
         }
         if(index(fg)<0||!IsWindowVisible(fg)||IsIconic(fg)||!IsWindowEnabled(fg)||cloaked(fg)){
-            ShowWindow(hwnd,SW_HIDE);
-            if(index(active)<0)active=nullptr;
+            // A child stays in its parent's Z-order, even when another app is active.
+            if(index(active)<0){active=nullptr;unmount();}
+            else if(IsWindowVisible(active)&&!IsIconic(active))layout();
             return;
         }
         if(active!=fg)group(fg,false);
-        if(active!=fg){ShowWindow(hwnd,SW_HIDE);return;}
-        RECT r{};
-        if(FAILED(DwmGetWindowAttribute(active,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))))GetWindowRect(active,&r);
-        layout(r);
+        if(active!=fg)return;
+        layout();
     }
+    int closeX(int i)const{return px(27)+(i-first+1)*step-px(21);}
     int hit(int x,int y)const{
+        if(!step)return -1;
         if(x<0||x>=width||y<0||y>=height)return -1;
         if(x<px(27))return Options;
         x-=px(27);
         if(x>=step*visible)return x<step*visible+px(30)?NewTab:-1;
         int i=first+x/step;
-        return x%step>=step-px(22)?CloseOffset+i:i;
+        int dx=x+px(27)-closeX(i),dy=y-height/2;
+        int radius=px(strip::buttonSize/2);
+        return dx>=-radius&&dx<radius&&dy>=-radius&&dy<radius?CloseOffset+i:i;
     }
     void draw(){
         PAINTSTRUCT ps{};HDC out=BeginPaint(hwnd,&ps);
-        HDC dc=CreateCompatibleDC(out);
-        auto bitmap=CreateCompatibleBitmap(out,width,height);
-        auto old=SelectObject(dc,bitmap);
-        auto font=CreateFont(-px(13),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Yu Gothic UI");
-        auto prev=SelectObject(dc,font);
-        SetBkMode(dc,TRANSPARENT);
-        SelectObject(dc,GetStockObject(DC_BRUSH));SelectObject(dc,GetStockObject(NULL_PEN));
-        auto bg=dark?RGB(31,31,31):RGB(232,237,244);
-        auto fg=dark?RGB(242,242,242):RGB(32,35,40);
-        auto over=dark?RGB(81,81,81):RGB(208,221,239);
-        SetDCBrushColor(dc,bg);Rectangle(dc,0,0,width+1,height+1);
-        auto label=[&](int x,int w,const wstring& text,UINT style=DT_CENTER){
-            RECT rect{x,0,x+w,height};
-            DrawText(dc,text.c_str(),-1,&rect,DT_NOPREFIX|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|style);
-        };
-        auto button=[&](int x,int id,const wchar_t* glyph){
-            SetTextColor(dc,fg);
-            if(hover==id){
-                SetDCBrushColor(dc,over);RoundRect(dc,x,1,x+px(26),height-1,px(6),px(6));
-            }
-            label(x,px(26),glyph);
-        };
-        button(0,Options,L"▼");
-        for(int i=first;i<first+visible&&i<count();i++){
-            int x=px(27)+(i-first)*step,r=x+step;
-            bool on=tabs[i].h==active;
-            auto color=on?(dark?RGB(59,59,59):RGB(255,255,255)):
-                (hover==i||hover==i+CloseOffset)?over:(dark?RGB(42,42,42):RGB(221,228,237));
-            SetDCBrushColor(dc,color);
-            POINT shape[]={{x,height},{x+px(5),px(3)},{x+px(8),1},{r-px(8),1},{r-px(5),px(3)},{r,height}};
-            Polygon(dc,shape,6);
-            SetTextColor(dc,fg);
-            if(step>px(76)){
-                SetDCBrushColor(dc,RGB(242,179,59));
-                Rectangle(dc,x+px(10),px(8),x+px(17),px(12));
-                SetDCBrushColor(dc,RGB(255,208,85));
-                Rectangle(dc,x+px(10),px(10),x+px(25),px(20));
-                label(x+px(29),step-px(53),tabs[i].label,DT_LEFT);
-            }
-            if(hover==i+CloseOffset){
-                SetDCBrushColor(dc,RGB(205,66,60));SetTextColor(dc,RGB(255,255,255));
-                Ellipse(dc,r-px(22),height/2-px(8),r-px(6),height/2+px(8));
-            }
-            label(r-px(24),px(20),L"×");
-        }
-        button(px(28)+step*visible,NewTab,L"＋");
-        BitBlt(out,0,0,width,height,dc,0,0,SRCCOPY);
-        SelectObject(dc,prev);DeleteObject(font);SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+        renderer.paint(out,*this);
         EndPaint(hwnd,&ps);
     }
     void close(int i){
         if(i<0||i>=count())return;
         HWND h=tabs[i].h;
-        if(!explorer(h)||!IsWindowEnabled(h)||cloaked(h))return;
-        if(h==active&&count()>1)group(tabs[(i+1)%count()].h,true);
-        if(h!=active&&ours(h))reveal(h);
+        if(!explorer(h)||!IsWindowEnabled(h)||(!ours(h)&&cloaked(h)))return;
+        if(h==active&&count()>1){
+            closingAfterSwitch=h;
+            group(tabs[i+1<count()?i+1:i-1].h,true);
+            if(!pending)closingAfterSwitch=nullptr;
+            return;
+        }
         PostMessage(h,WM_CLOSE,0,0);nextScan=0;
     }
     void menu(){
@@ -305,65 +313,65 @@ struct Bar {
         }
         AppendMenu(m,MF_SEPARATOR,0,nullptr);
         AppendMenu(m,MF_STRING,3,L"Trifolium を終了");
-        POINT p{};GetCursorPos(&p);SetForegroundWindow(hwnd);
-        int command=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,hwnd,nullptr);
+        POINT p{};GetCursorPos(&p);
+        HWND owner=hwnd&&IsWindowVisible(hwnd)?hwnd:controller;
+        if(owner==controller)SetForegroundWindow(controller);
+        int command=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,owner,nullptr);
         DestroyMenu(m);menuOpen=false;
-        if(command==3){DestroyWindow(hwnd);return;}
+        if(command==3){DestroyWindow(controller);return;}
         if(command==2){paused=!paused;if(paused)release();nextScan=0;}
-        if(command==1)launch();
+        if(command==1)addTab();
         else if(command>=100&&command-100<count())group(tabs[command-100].h,true);
         else if(active&&explorer(active)&&!IsIconic(active))SetForegroundWindow(active);
     }
     LRESULT message(UINT m,WPARAM a,LPARAM b){
-        if(m==taskbar){tray();return 0;}
         int id=hit(GET_X_LPARAM(b),GET_Y_LPARAM(b));
         switch(m){
-        case WM_CREATE:tray();SetTimer(hwnd,1,90,nullptr);return 0;
-        case WM_TIMER:tick();return 0;
         case WM_ERASEBKGND:return 1;
         case WM_PAINT:draw();return 0;
+        case WM_PRINTCLIENT:renderer.paint(reinterpret_cast<HDC>(a),*this);return 0;
         case WM_SETTINGCHANGE:case WM_THEMECHANGED:nextScan=0;return 0;
-        case WM_MOUSEACTIVATE:return MA_ACTIVATE;
+        case WM_MOUSEACTIVATE:return GetForegroundWindow()==active?MA_NOACTIVATE:MA_ACTIVATE;
         case WM_NCHITTEST:{
             POINT p{GET_X_LPARAM(b),GET_Y_LPARAM(b)};ScreenToClient(hwnd,&p);
-            return hit(p.x,p.y)<0?HTTRANSPARENT:HTCLIENT;
+            // NewTab and Options also have negative IDs. Only -1 is empty.
+            return hit(p.x,p.y)==-1?HTTRANSPARENT:HTCLIENT;
         }
-        case WM_MOUSELEAVE:hover=-1;InvalidateRect(hwnd,nullptr,FALSE);return 0;
+        case WM_MOUSELEAVE:hover=-1;redraw();return 0;
         case WM_MOUSEMOVE:{
             TRACKMOUSEEVENT tr{sizeof(tr),TME_LEAVE,hwnd,0};TrackMouseEvent(&tr);
             if(pressed>=0&&pressed<count()&&id>=0&&id<count()&&pressed!=id&&GetCapture()==hwnd){
                 auto t=tabs[pressed];tabs.erase(tabs.begin()+pressed);tabs.insert(tabs.begin()+id,t);pressed=id;
             }
-            if(hover!=id){hover=id;InvalidateRect(hwnd,nullptr,FALSE);}
+            if(hover!=id){hover=id;redraw();}
             return 0;
         }
-        case WM_LBUTTONDOWN:pressed=id;SetCapture(hwnd);return 0;
-        case WM_CAPTURECHANGED:pressed=-1;return 0;
+        case WM_LBUTTONDOWN:hover=pressed=id;SetCapture(hwnd);redraw();return 0;
+        case WM_CAPTURECHANGED:pressed=-1;redraw();return 0;
         case WM_LBUTTONUP:{
             int before=pressed;ReleaseCapture();
             if(before!=id&&active)SetForegroundWindow(active);
             if(before==id){
-                if(id==NewTab){if(active)SetForegroundWindow(active);launch();}
+                if(id==NewTab)addTab();
                 else if(id==Options)menu();
                 else if(id>=CloseOffset)close(id-CloseOffset);
                 else if(id>=0&&id<count())group(tabs[id].h,true);
             }
             return 0;
         }
-        case WM_MBUTTONUP:if(id>=0)close(id%CloseOffset);if(active)SetForegroundWindow(active);return 0;
+        case WM_MBUTTONUP:if(id>=0)close(id%CloseOffset);return 0;
         case WM_RBUTTONUP:menu();return 0;
         case WM_MOUSEWHEEL:
             if(count())group(tabs[(index(active)+(GET_WHEEL_DELTA_WPARAM(a)<0?1:count()-1))%count()].h,true);
             return 0;
-        case TrayMessage:
-            if(b==WM_RBUTTONUP||b==WM_LBUTTONUP)menu();
-            return 0;
-        case WM_DESTROY:
-            KillTimer(hwnd,1);release();Shell_NotifyIcon(NIM_DELETE,&icon);PostQuitMessage(0);return 0;
+        case WM_NCDESTROY:{
+            auto old=hwnd;hwnd=nullptr;hover=pressed=-1;
+            return DefWindowProc(old,m,a,b);
+        }
         }
         return DefWindowProc(hwnd,m,a,b);
     }
-    static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM a,LPARAM b){
+    static LRESULT CALLBACK stripProc(HWND h,UINT m,WPARAM a,LPARAM b){
         auto self=reinterpret_cast<Bar*>(GetWindowLongPtr(h,GWLP_USERDATA));
         if(m==WM_NCCREATE){
             self=static_cast<Bar*>(reinterpret_cast<CREATESTRUCT*>(b)->lpCreateParams);
@@ -371,10 +379,31 @@ struct Bar {
         }
         return self?self->message(m,a,b):DefWindowProc(h,m,a,b);
     }
+    static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM a,LPARAM b){
+        auto self=reinterpret_cast<Bar*>(GetWindowLongPtr(h,GWLP_USERDATA));
+        if(m==WM_NCCREATE){
+            self=static_cast<Bar*>(reinterpret_cast<CREATESTRUCT*>(b)->lpCreateParams);
+            self->controller=h;SetWindowLongPtr(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
+        }
+        if(!self)return DefWindowProc(h,m,a,b);
+        if(m==self->taskbar){self->tray();return 0;}
+        switch(m){
+        case WM_CREATE:self->tray();SetTimer(h,1,90,nullptr);return 0;
+        case WM_TIMER:self->tick();return 0;
+        case WM_SETTINGCHANGE:case WM_THEMECHANGED:self->nextScan=0;return 0;
+        case TrayMessage:if(b==WM_RBUTTONUP||b==WM_LBUTTONUP)self->menu();return 0;
+        case WM_DESTROY:
+            KillTimer(h,1);self->release();Shell_NotifyIcon(NIM_DELETE,&self->icon);
+            PostQuitMessage(0);return 0;
+        }
+        return DefWindowProc(h,m,a,b);
+    }
     bool create(HINSTANCE app){
-        WNDCLASS wc{};wc.hInstance=app;wc.lpfnWndProc=proc;wc.lpszClassName=BarClass;
+        WNDCLASS wc{};wc.hInstance=app;wc.lpfnWndProc=stripProc;wc.lpszClassName=L"Trifolium.Strip";
         wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
-        return RegisterClass(&wc)&&CreateWindowEx(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
+        if(!RegisterClass(&wc))return false;
+        wc.lpfnWndProc=proc;wc.lpszClassName=BarClass;
+        return RegisterClass(&wc)&&CreateWindowEx(WS_EX_TOOLWINDOW,
             BarClass,L"Trifolium",WS_POPUP,0,0,0,0,nullptr,nullptr,app,this);
     }
 };
@@ -409,7 +438,7 @@ int run(HINSTANCE app,int argc,wchar_t** argv){
     if(running){if(argc==1)launch();CloseHandle(lock);return 0;}
     Bar bar;
     if(!bar.create(app))return 1;
-    if(!startRecovery()){DestroyWindow(bar.hwnd);return 1;}
+    if(!startRecovery()){DestroyWindow(bar.controller);return 1;}
     bar.scan();
     if(argc==1){
         if(bar.tabs.empty())launch();
