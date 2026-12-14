@@ -107,6 +107,44 @@ struct Bar {
         fast=busy;SetTimer(controller,1,busy?15:90,nullptr);
     }
     int px(int n)const{return MulDiv(n,dpi,96);}
+    // Stay out of Explorer's wheel dispatch. A single gesture can generate
+    // many small deltas or outlive the window that first received it.
+    static constexpr UINT_PTR wheelTimer=2;
+    HWND wheelSource{};
+    int wheelRest=0,wheelSteps=0;
+    ULONGLONG wheelDue=0,lastWheel=0;
+    bool wheelEnabled=true;
+    void cancelWheel(){
+        if(wheelSource)KillTimer(controller,wheelTimer);
+        wheelSource=nullptr;wheelRest=wheelSteps=0;
+    }
+    void wheel(HWND source,int delta){
+        if(!wheelEnabled||!delta||!active||source!=hwnd||paused||menuOpen||pending||
+           closingAfterSwitch||opening||count()<2||GetCapture()||GetForegroundWindow()!=active)return;
+        auto now=GetTickCount64();
+        if(wheelSource!=source||now-lastWheel>500)cancelWheel();
+        wheelSource=source;
+        lastWheel=now;
+        wheelRest-=delta;
+        wheelSteps=(wheelSteps+wheelRest/WHEEL_DELTA)%count();
+        wheelRest%=WHEEL_DELTA;
+        wheelDue=now+85;
+        SetTimer(controller,wheelTimer,85,nullptr);
+    }
+    void flushWheel(){
+        if(!wheelSource||GetTickCount64()<wheelDue)return;
+        KillTimer(controller,wheelTimer);
+        if(!wheelSteps)return;
+        HWND source=wheelSource;
+        int steps=wheelSteps;
+        cancelWheel();
+        int i=index(active),n=count();
+        if(n<2||i<0||source!=hwnd||GetParent(source)!=active||!IsWindowVisible(source)||
+           paused||menuOpen||pending||closingAfterSwitch||opening||GetCapture()||
+           GetForegroundWindow()!=active)return;
+        HWND target=tabs[(i+steps%n+n)%n].h;
+        if(target!=active&&IsWindow(target))group(target,true);
+    }
     int count()const{return int(tabs.size());}
     int index(HWND h)const{
         for(int i=0;i<count();++i)if(tabs[i].h==h)return i;
@@ -153,6 +191,7 @@ struct Bar {
         }
     }
     void release(){
+        cancelWheel();
         unmount();
         for(auto& t:tabs){retire(t);reveal(t.h);}
         pace(false);warming=false;opening=0;
@@ -222,6 +261,7 @@ struct Bar {
         if(changed)redraw();
     }
     void group(HWND dest,bool activate){
+        cancelWheel();
         if(activate&&dest==active&&GetForegroundWindow()==active&&IsWindowVisible(active)&&!IsIconic(active))return;
         if(index(dest)<0||!explorer(dest)||!IsWindowEnabled(dest)||(!ours(dest)&&cloaked(dest)))return;
         if(activate){
@@ -404,10 +444,12 @@ struct Bar {
         PostMessage(h,WM_CLOSE,0,0);nextScan=0;
     }
     void menu(){
+        cancelWheel();
         menuOpen=true;
         HMENU m=CreatePopupMenu();
         AppendMenu(m,MF_STRING,1,L"新しい Explorer を開く");
         AppendMenu(m,MF_STRING,2,paused?L"タブ化を再開":L"タブ化を一時停止");
+        AppendMenu(m,MF_STRING|(wheelEnabled?MF_CHECKED:0),4,L"ホイールでタブを切り替える");
         AppendMenu(m,MF_SEPARATOR,0,nullptr);
         for(int i=0;i<count();i++){
             wstring s=tabs[i].label;
@@ -422,6 +464,7 @@ struct Bar {
         int command=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,owner,nullptr);
         DestroyMenu(m);menuOpen=false;
         if(command==3){DestroyWindow(controller);return;}
+        if(command==4)wheelEnabled=!wheelEnabled;
         if(command==2){paused=!paused;if(paused)release();nextScan=0;}
         if(command==1)addTab();
         else if(command>=100&&command-100<count())group(tabs[command-100].h,true);
@@ -449,7 +492,7 @@ struct Bar {
             if(hover!=id){hover=id;redraw();}
             return 0;
         }
-        case WM_LBUTTONDOWN:hover=pressed=id;SetCapture(hwnd);if(id>=CloseOffset||id<0)redraw();return 0;
+        case WM_LBUTTONDOWN:cancelWheel();hover=pressed=id;SetCapture(hwnd);if(id>=CloseOffset||id<0)redraw();return 0;
         case WM_CAPTURECHANGED:if(pressed>=CloseOffset||pressed<0)redraw();pressed=-1;return 0;
         case WM_LBUTTONUP:{
             int before=pressed;ReleaseCapture();
@@ -464,10 +507,8 @@ struct Bar {
         }
         case WM_MBUTTONUP:if(id>=0)close(id%CloseOffset);return 0;
         case WM_RBUTTONUP:menu();return 0;
-        case WM_MOUSEWHEEL:
-            if(count())group(tabs[(index(active)+(GET_WHEEL_DELTA_WPARAM(a)<0?1:count()-1))%count()].h,true);
-            return 0;
         case WM_NCDESTROY:{
+            cancelWheel();
             auto old=hwnd;hwnd=nullptr;hover=pressed=-1;
             return DefWindowProc(old,m,a,b);
         }
@@ -479,6 +520,11 @@ struct Bar {
         if(m==WM_NCCREATE){
             self=static_cast<Bar*>(reinterpret_cast<CREATESTRUCT*>(b)->lpCreateParams);
             self->hwnd=h;SetWindowLongPtr(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
+        }
+        if(m==WM_MOUSEWHEEL||m==WM_MOUSEHWHEEL){
+            // Never pass wheel input from a cached strip up to a hidden Explorer.
+            if(self&&m==WM_MOUSEWHEEL)self->wheel(h,GET_WHEEL_DELTA_WPARAM(a));
+            return 0;
         }
         if(self&&m==WM_NCDESTROY){
             for(auto& e:self->tabs)if(e.strip==h)e.strip=nullptr;
@@ -500,7 +546,10 @@ struct Bar {
         if(m==self->taskbar){self->tray();return 0;}
         switch(m){
         case WM_CREATE:self->tray();SetTimer(h,1,90,nullptr);return 0;
-        case WM_TIMER:self->tick();return 0;
+        case WM_TIMER:
+            if(a==wheelTimer)self->flushWheel();
+            else if(a==1)self->tick();
+            return 0;
         case WM_SETTINGCHANGE:case WM_THEMECHANGED:self->nextScan=0;return 0;
         case TrayMessage:if(b==WM_RBUTTONUP||b==WM_LBUTTONUP)self->menu();return 0;
         case WM_DESTROY:

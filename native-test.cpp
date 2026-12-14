@@ -133,6 +133,46 @@ int main(){
                 click(one);check(wait([&]{return selected(one,two);}),"cached return");
             }
             check(bar.hwnd==firstStrip,"reuse tab strip");
+            auto sendWheel=[&](HWND strip,int amount){
+                POINT p{bar.px(46),bar.px(12)};
+                ClientToScreen(strip,&p);
+                SendMessage(strip,WM_MOUSEWHEEL,MAKEWPARAM(0,amount),MAKELPARAM(p.x,p.y));
+            };
+            auto pumpFor=[&](int milliseconds){
+                auto end=GetTickCount64()+milliseconds;
+                wait([&]{return GetTickCount64()>=end;});
+            };
+            for(int n=0;n<100;++n)sendWheel(bar.hwnd,-120);
+            check(!bar.pending&&bar.active==one,"no switch during synchronous wheel dispatch");
+            pumpFor(180);
+            check(selected(one,two),"100 notches coalesced");
+            for(int n=0;n<4;++n)sendWheel(bar.hwnd,-30);
+            check(wait([&]{return selected(two,one);}),"four partial wheel deltas switch once");
+            sendWheel(firstStrip,120);
+            pumpFor(180);
+            check(selected(two,one),"ignore wheel on inactive child");
+            for(int n=0;n<101;++n)sendWheel(bar.hwnd,120);
+            check(wait([&]{return selected(one,two);}),"rapid reverse wheel");
+            bar.wheelEnabled=false;
+            sendWheel(bar.hwnd,-120);pumpFor(180);
+            check(selected(one,two),"wheel disabled");
+            bar.wheelEnabled=true;
+            auto physicalWheel=[&](int amount){
+                POINT point{bar.px(46),bar.px(12)},saved{};
+                ClientToScreen(bar.hwnd,&point);
+                if(!GetCursorPos(&saved)||WindowFromPoint(point)!=bar.hwnd||
+                    !SetCursorPos(point.x,point.y))return false;
+                INPUT input{};input.type=INPUT_MOUSE;input.mi.dwFlags=MOUSEEVENTF_WHEEL;
+                input.mi.mouseData=DWORD(amount);
+                bool sent=WindowFromPoint(point)==bar.hwnd&&SendInput(1,&input,sizeof(INPUT))==1;
+                pumpFor(180);
+                POINT end{};
+                if(GetCursorPos(&end)&&end.x==point.x&&end.y==point.y)SetCursorPos(saved.x,saved.y);
+                return sent;
+            };
+            if(check(physicalWheel(-120)&&wait([&]{return selected(two,one);}),"mouse wheel down on live strip"))
+                check(physicalWheel(120)&&wait([&]{return selected(one,two);}),"mouse wheel up on live strip");
+            check(IsWindow(one)&&IsWindow(two),"both Explorer windows survived");
             check(wait([&]{
                 RECT rect{};GetWindowRect(bar.hwnd,&rect);
                 POINT p{rect.left+bar.px(40),rect.top+bar.px(14)};
